@@ -1,0 +1,702 @@
+// Печка — значок в строке меню: какие процессы долго грузят процессор, с кнопкой «Остановить».
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import Darwin
+
+// MARK: - Настройки
+
+let idleInterval: TimeInterval = 5        // опрос, пока панель закрыта
+let liveInterval: TimeInterval = 2        // опрос, пока панель открыта
+let sustainedWindow: TimeInterval = 180   // сколько секунд нагрузка должна держаться
+let hotThreshold: Double = 80             // % одного ядра, выше которого процесс считается горячим
+let nowListSize = 5                       // сколько процессов показывать в «Сейчас»
+let sparkPoints = 40                      // точек в графике у процесса
+
+// MARK: - Процессы
+
+struct Proc {
+    let pid: pid_t
+    let ppid: pid_t
+    let uid: uid_t
+    let cpuSeconds: Double
+    let elapsed: Double
+    let args: String
+}
+
+/// «1-02:03:04», «347:50.37», «00:17» → секунды.
+func parseClock(_ s: Substring) -> Double {
+    var days = 0.0
+    var rest = s
+    if let dash = rest.firstIndex(of: "-") {
+        days = Double(rest[..<dash]) ?? 0
+        rest = rest[rest.index(after: dash)...]
+    }
+    var total = 0.0
+    for part in rest.split(separator: ":") { total = total * 60 + (Double(part) ?? 0) }
+    return days * 86400 + total
+}
+
+func runPS() -> [Proc] {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/bin/ps")
+    task.arguments = ["-axww", "-o", "pid=,ppid=,uid=,time=,etime=,args="]
+    let pipe = Pipe()
+    task.standardOutput = pipe
+    task.standardError = FileHandle.nullDevice
+    do { try task.run() } catch { return [] }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard let text = String(data: data, encoding: .utf8) else { return [] }
+
+    var result: [Proc] = []
+    for line in text.split(separator: "\n") {
+        // первые пять полей — без пробелов, остальное — командная строка
+        var fields: [Substring] = []
+        var rest = line[...]
+        for _ in 0..<5 {
+            rest = rest.drop(while: { $0 == " " })
+            guard let end = rest.firstIndex(of: " ") else { break }
+            fields.append(rest[..<end])
+            rest = rest[end...]
+        }
+        guard fields.count == 5,
+              let pid = pid_t(fields[0]), let ppid = pid_t(fields[1]), let uid = uid_t(fields[2])
+        else { continue }
+        result.append(Proc(pid: pid, ppid: ppid, uid: uid,
+                           cpuSeconds: parseClock(fields[3]), elapsed: parseClock(fields[4]),
+                           args: String(rest.drop(while: { $0 == " " }))))
+    }
+    return result
+}
+
+func executablePath(_ pid: pid_t) -> String? {
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : nil
+}
+
+func workingDirectory(_ pid: pid_t) -> String? {
+    var info = proc_vnodepathinfo()
+    let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+    let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) { raw in
+        String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+    }
+    return path.isEmpty ? nil : path
+}
+
+/// «/Applications/Claude.app/Contents/Frameworks/…» → «/Applications/Claude.app»
+func outerBundle(_ executable: String) -> String? {
+    guard let r = executable.range(of: ".app/Contents/") else { return nil }
+    return String(executable[..<r.lowerBound]) + ".app"
+}
+
+/// Имя, под которым процесс себя запустил: у «ugrep», запущенного бинарником claude, — «ugrep».
+func displayName(_ p: Proc) -> String {
+    let first = p.args.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+    if !first.isEmpty && !first.hasPrefix("/") { return (first as NSString).lastPathComponent }
+    if let path = executablePath(p.pid) { return (path as NSString).lastPathComponent }
+    return (first as NSString).lastPathComponent
+}
+
+/// Ближайшее приложение среди предков — кто запустил процесс.
+func launcher(_ p: Proc, byPid: [pid_t: Proc]) -> (name: String, bundle: String)? {
+    var cur = byPid[p.ppid]
+    var hops = 0
+    while let c = cur, c.pid > 1, hops < 30 {
+        if let exe = executablePath(c.pid), let bundle = outerBundle(exe) {
+            return (((bundle as NSString).lastPathComponent as NSString).deletingPathExtension, bundle)
+        }
+        cur = byPid[c.ppid]
+        hops += 1
+    }
+    return nil
+}
+
+func formatDuration(_ s: Double) -> String {
+    let m = Int(s / 60)
+    if m < 1 { return "\(Int(s)) с" }
+    if m < 60 { return "\(m) мин" }
+    let h = m / 60
+    if h < 24 { return m % 60 == 0 ? "\(h) ч" : "\(h) ч \(m % 60) мин" }
+    return "\(h / 24) д \(h % 24) ч"
+}
+
+func shortenHome(_ path: String) -> String {
+    let home = NSHomeDirectory()
+    return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+}
+
+// MARK: - Загрузка ядер
+
+final class CoreSampler {
+    private var prev: [(busy: UInt64, total: UInt64)] = []
+
+    func sample() -> [Double] {
+        var count: natural_t = 0
+        var info: processor_info_array_t?
+        var infoCount: mach_msg_type_number_t = 0
+        guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count, &info, &infoCount) == KERN_SUCCESS,
+              let info else { return [] }
+        defer {
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: info)),
+                          vm_size_t(Int(infoCount) * MemoryLayout<integer_t>.stride))
+        }
+        var cur: [(busy: UInt64, total: UInt64)] = []
+        for i in 0..<Int(count) {
+            let base = i * Int(CPU_STATE_MAX)
+            let tick = { (state: Int32) in UInt64(UInt32(bitPattern: info[base + Int(state)])) }
+            let busy = tick(CPU_STATE_USER) + tick(CPU_STATE_SYSTEM) + tick(CPU_STATE_NICE)
+            cur.append((busy, busy + tick(CPU_STATE_IDLE)))
+        }
+        defer { prev = cur }
+        guard prev.count == cur.count else { return Array(repeating: 0, count: cur.count) }
+        return zip(cur, prev).map { c, p in
+            let total = Double(c.total &- p.total)
+            return total > 0 ? Double(c.busy &- p.busy) / total : 0
+        }
+    }
+}
+
+// MARK: - Наблюдение
+
+struct Sample { let wall: Double; let cpu: Double }
+
+struct ProcRow: Identifiable {
+    let id: pid_t
+    let name: String
+    let args: String
+    let percent: Double
+    let sustained: Bool
+    let history: [Double]
+    let elapsed: Double
+    let launcher: String?
+    let iconPath: String?
+    let cwd: String?
+    let killable: Bool
+}
+
+final class Monitor: ObservableObject {
+    @Published var hot: [ProcRow] = []
+    @Published var top: [ProcRow] = []
+    @Published var cores: [Double] = []
+    @Published var thermal: ProcessInfo.ThermalState = .nominal
+    @Published var errors: [pid_t: String] = [:]
+
+    private var history: [pid_t: [Sample]] = [:]
+    private let coreSampler = CoreSampler()
+    private let selfPid = getpid()
+
+    var total: Double { cores.isEmpty ? 0 : cores.reduce(0, +) / Double(cores.count) }
+
+    func tick() {
+        let now = Date().timeIntervalSince1970
+        let procs = runPS()
+        let byPid = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        cores = coreSampler.sample()
+        thermal = ProcessInfo.processInfo.thermalState
+
+        struct Candidate { let proc: Proc; let current: Double; let sustained: Double?; let series: [Double] }
+        var candidates: [Candidate] = []
+        var fresh: [pid_t: [Sample]] = [:]
+
+        for p in procs where p.pid != selfPid {
+            var h = history[p.pid] ?? []
+            if let last = h.last, p.cpuSeconds < last.cpu { h = [] }   // pid достался другому процессу
+            h.append(Sample(wall: now, cpu: p.cpuSeconds))
+            h.removeAll { now - $0.wall > sustainedWindow + idleInterval * 2 }
+            fresh[p.pid] = h
+
+            var series: [Double] = []
+            for i in h.indices.dropFirst() where h[i].wall > h[i - 1].wall {
+                series.append((h[i].cpu - h[i - 1].cpu) / (h[i].wall - h[i - 1].wall) * 100)
+            }
+            let current = series.last ?? 0
+
+            var sustained: Double?
+            if let first = h.first, now - first.wall >= sustainedWindow {
+                let avg = (p.cpuSeconds - first.cpu) / (now - first.wall) * 100
+                if avg >= hotThreshold { sustained = avg }
+            } else if !series.isEmpty, p.elapsed >= sustainedWindow, current >= hotThreshold {
+                // истории ещё мало (Печка только запущена) — берём среднее за всю жизнь процесса
+                let avg = p.cpuSeconds / p.elapsed * 100
+                if avg >= hotThreshold { sustained = avg }
+            }
+            if current >= 1 || sustained != nil {
+                candidates.append(Candidate(proc: p, current: current, sustained: sustained,
+                                            series: Array(series.suffix(sparkPoints))))
+            }
+        }
+        history = fresh
+
+        func row(_ c: Candidate) -> ProcRow {
+            let p = c.proc
+            let from = launcher(p, byPid: byPid)
+            let ownBundle = executablePath(p.pid).flatMap(outerBundle)
+            let name = displayName(p)
+            return ProcRow(id: p.pid, name: name, args: p.args,
+                           percent: c.sustained ?? c.current, sustained: c.sustained != nil,
+                           history: c.series, elapsed: p.elapsed,
+                           launcher: from?.name == name ? nil : from?.name,
+                           iconPath: ownBundle ?? from?.bundle,
+                           cwd: workingDirectory(p.pid).map(shortenHome),
+                           killable: p.uid == getuid())
+        }
+        let hotC = candidates.filter { $0.sustained != nil }.sorted { $0.sustained! > $1.sustained! }
+        let hotPids = Set(hotC.map { $0.proc.pid })
+        let topC = candidates.filter { !hotPids.contains($0.proc.pid) }.sorted { $0.current > $1.current }.prefix(nowListSize)
+        hot = hotC.map(row)
+        top = topC.map(row)
+        errors = errors.filter { byPid[$0.key] != nil }
+    }
+
+    func stop(_ row: ProcRow) {
+        errors[row.id] = nil
+        // pid мог достаться другому процессу
+        guard runPS().first(where: { $0.pid == row.id })?.args == row.args else { tick(); return }
+        if kill(row.id, SIGTERM) != 0 {
+            errors[row.id] = "Не получилось остановить: " + (errno == EPERM ? "нет прав" : String(cString: strerror(errno)))
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.tick() }
+        // не ушёл сам за 3 секунды — останавливаем принудительно
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            if runPS().first(where: { $0.pid == row.id })?.args == row.args { kill(row.id, SIGKILL) }
+            self?.tick()
+        }
+    }
+}
+
+// MARK: - Цвета
+
+/// 0 — тёплый жёлтый, 1 — красный.
+func heat(_ f: Double) -> Color {
+    let x = min(max(f, 0), 1)
+    return Color(hue: 0.13 * (1 - x), saturation: 0.6 + 0.3 * x, brightness: 0.97)
+}
+
+func percentColor(_ p: Double) -> Color { p < 20 ? .secondary : heat((p - 20) / 180) }
+
+let flameGradient = LinearGradient(colors: [heat(0), heat(0.55), heat(1)], startPoint: .bottom, endPoint: .top)
+
+enum IconCache {
+    private static var cache: [String: NSImage] = [:]
+    static func icon(_ path: String?) -> NSImage {
+        let key = path ?? ""
+        if let i = cache[key] { return i }
+        let img = path.map { NSWorkspace.shared.icon(forFile: URL(fileURLWithPath: $0).resolvingSymlinksInPath().path) } ?? NSWorkspace.shared.icon(for: .unixExecutable)
+        cache[key] = img
+        return img
+    }
+}
+
+// MARK: - Панель
+
+struct PopoverView: View {
+    @ObservedObject var monitor: Monitor
+    var onQuit: () -> Void
+    @State private var expanded: pid_t?
+    @State private var confirming: pid_t?
+
+    init(monitor: Monitor, onQuit: @escaping () -> Void, expanded: pid_t? = nil, confirming: pid_t? = nil) {
+        self.monitor = monitor
+        self.onQuit = onQuit
+        _expanded = State(initialValue: expanded)
+        _confirming = State(initialValue: confirming)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().padding(.horizontal, 14)
+
+            VStack(alignment: .leading, spacing: 2) {
+                if !monitor.hot.isEmpty {
+                    SectionTitle(text: "Долго грузят")
+                    ForEach(monitor.hot) { rowView($0) }
+                }
+                SectionTitle(text: "Сейчас")
+                if monitor.top.isEmpty {
+                    Text("Нагрузки нет")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                }
+                ForEach(monitor.top) { rowView($0) }
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+
+            Divider().padding(.horizontal, 14)
+            HStack {
+                Spacer()
+                Button("Выйти", action: onQuit)
+                    .buttonStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+        }
+        .frame(width: 430)
+        .animation(.easeOut(duration: 0.2), value: expanded)
+        .animation(.easeOut(duration: 0.2), value: confirming)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("\(Int((monitor.total * 100).rounded()))%")
+                        .font(.system(size: 38, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(monitor.total < 0.25 ? Color.primary : heat(monitor.total))
+                        .contentTransition(.numericText())
+                    Text("процессор")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Burners(loads: monitor.cores)
+            }
+            if let label = thermalLabel {
+                Label(label, systemImage: "thermometer.high")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.red.opacity(0.16)))
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 12)
+    }
+
+    private var thermalLabel: String? {
+        switch monitor.thermal {
+        case .fair: return "Перегрев: лёгкий"
+        case .serious: return "Перегрев: сильный"
+        case .critical: return "Перегрев: критический"
+        default: return nil
+        }
+    }
+
+    private func rowView(_ row: ProcRow) -> some View {
+        ProcessRowView(row: row, error: monitor.errors[row.id],
+                       expanded: $expanded, confirming: $confirming,
+                       onStop: { monitor.stop($0); confirming = nil })
+    }
+}
+
+struct SectionTitle: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
+    }
+}
+
+/// Ядра процессора — как конфорки: чем выше пламя, тем сильнее загружено.
+struct Burners: View {
+    let loads: [Double]
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 5) {
+            ForEach(Array(loads.enumerated()), id: \.offset) { _, load in
+                ZStack(alignment: .bottom) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(flameGradient)
+                        .frame(height: max(4, 44 * load))
+                        .opacity(0.35 + 0.65 * load)
+                }
+                .frame(width: 9, height: 44)
+                .animation(.easeOut(duration: 0.6), value: load)
+            }
+        }
+    }
+}
+
+struct Sparkline: View {
+    let values: [Double]
+    let color: Color
+    var body: some View {
+        GeometryReader { g in
+            let top = max(values.max() ?? 0, 100)
+            let step = g.size.width / CGFloat(sparkPoints - 1)
+            let offset = sparkPoints - values.count
+            let pts = values.enumerated().map { i, v in
+                CGPoint(x: CGFloat(i + offset) * step, y: g.size.height * (1 - CGFloat(v / top)))
+            }
+            ZStack {
+                if let first = pts.first, let last = pts.last {
+                    Path { p in
+                        p.move(to: CGPoint(x: first.x, y: g.size.height))
+                        pts.forEach { p.addLine(to: $0) }
+                        p.addLine(to: CGPoint(x: last.x, y: g.size.height))
+                        p.closeSubpath()
+                    }
+                    .fill(LinearGradient(colors: [color.opacity(0.35), color.opacity(0)], startPoint: .top, endPoint: .bottom))
+                    Path { p in
+                        p.move(to: first)
+                        pts.dropFirst().forEach { p.addLine(to: $0) }
+                    }
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
+    }
+}
+
+struct PillButtonStyle: ButtonStyle {
+    var fill: Color
+    var foreground: Color = .white
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 11).padding(.vertical, 4)
+            .background(Capsule().fill(fill.opacity(configuration.isPressed ? 0.7 : 1)))
+            .foregroundStyle(foreground)
+    }
+}
+
+struct ProcessRowView: View {
+    let row: ProcRow
+    let error: String?
+    @Binding var expanded: pid_t?
+    @Binding var confirming: pid_t?
+    let onStop: (ProcRow) -> Void
+    @State private var hover = false
+    @State private var stopHover = false
+
+    private var color: Color { row.sustained ? heat((row.percent - 20) / 180) : percentColor(row.percent) }
+    private var subtitle: String {
+        [formatDuration(row.elapsed), row.launcher.map { "из \($0)" }].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(nsImage: IconCache.icon(row.iconPath))
+                    .resizable().interpolation(.high)
+                    .frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Sparkline(values: row.history, color: row.percent < 20 ? Color.secondary : color)
+                    .frame(width: 56, height: 22)
+                Text("\(Int(row.percent.rounded()))%")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(color)
+                    .frame(minWidth: 50, alignment: .trailing)
+                if row.killable {
+                    Button { confirming = row.id } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 19))
+                            .foregroundStyle(stopHover ? Color.red : Color.secondary.opacity(0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: 22)
+                    .onHover { stopHover = $0 }
+                    .help("Остановить")
+                } else {
+                    Color.clear.frame(width: 22, height: 19)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { expanded = expanded == row.id ? nil : row.id }
+
+            if confirming == row.id {
+                confirmStrip
+            } else if expanded == row.id {
+                details
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red).padding(.leading, 38)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(hover ? Color.primary.opacity(0.06) : row.sustained ? Color.orange.opacity(0.09) : .clear)
+        )
+        .onHover { hover = $0 }
+    }
+
+    private var confirmStrip: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Остановить \(row.name)?").font(.system(size: 12, weight: .semibold))
+                Text("Несохранённое в нём пропадёт.").font(.caption).foregroundStyle(.secondary)
+            }
+            .fixedSize()
+            Spacer(minLength: 4)
+            Button("Отмена") { confirming = nil }
+                .buttonStyle(PillButtonStyle(fill: Color.primary.opacity(0.08), foreground: .primary))
+            Button("Остановить") { onStop(row) }
+                .buttonStyle(PillButtonStyle(fill: .red))
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.red.opacity(0.1)))
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(verbatim: "PID \(row.id)")
+                if let cwd = row.cwd {
+                    Text("·")
+                    Text(cwd).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            Text(row.args)
+                .font(.system(size: 11, design: .monospaced))
+                .lineLimit(3)
+                .textSelection(.enabled)
+            Button("Скопировать команду") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(row.args, forType: .string)
+            }
+            .buttonStyle(PillButtonStyle(fill: Color.primary.opacity(0.08), foreground: .primary))
+            .padding(.top, 2)
+        }
+        .padding(.leading, 38)
+    }
+}
+
+// MARK: - Строка меню
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let monitor = Monitor()
+    private var item: NSStatusItem!
+    private let popover = NSPopover()
+    private var lastTick: Date = .distantPast
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.target = self
+        item.button?.action = #selector(toggle(_:))
+        item.button?.imagePosition = .imageLeading
+        popover.behavior = .transient
+        popover.animates = true
+
+        refresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let interval = self.popover.isShown ? liveInterval : idleInterval
+            if Date().timeIntervalSince(self.lastTick) >= interval { self.refresh() }
+        }
+    }
+
+    private func refresh() {
+        lastTick = Date()
+        monitor.tick()
+        updateIcon()
+    }
+
+    private func symbol(_ name: String, color: NSColor?) -> NSImage? {
+        var img = NSImage(systemSymbolName: name, accessibilityDescription: "Печка")
+        if let color {
+            img = img?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]))
+            img?.isTemplate = false
+        } else {
+            img?.isTemplate = true
+        }
+        return img
+    }
+
+    private func updateIcon() {
+        guard let button = item.button else { return }
+        let overheated = monitor.thermal == .serious || monitor.thermal == .critical
+        if let worst = monitor.hot.first?.percent {
+            button.image = symbol("flame.fill", color: .systemOrange)
+            button.title = " \(Int(worst.rounded()))%"
+        } else if overheated {
+            button.image = symbol("thermometer.high", color: .systemRed)
+            button.title = ""
+        } else {
+            button.image = symbol("flame", color: nil)
+            button.title = ""
+        }
+    }
+
+    @objc private func toggle(_ sender: Any?) {
+        if popover.isShown { popover.performClose(sender); return }
+        guard let button = item.button else { return }
+        refresh()
+        let host = NSHostingController(rootView: PopoverView(monitor: monitor, onQuit: { NSApp.terminate(nil) }))
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: true)
+        popover.contentViewController?.view.window?.makeKey()
+    }
+}
+
+// MARK: - Картинка: Pechka --snapshot out.png [dark|light] [live] [hot] [expand|confirm]
+
+extension Monitor {
+    func loadDemo(overheated: Bool) {
+        cores = [0.98, 0.99, 0.97, 0.46, 0.31, 0.22, 0.12, 0.27, 0.08, 0.17]
+        thermal = overheated ? .serious : .nominal
+        func wave(_ base: Double, _ amp: Double, _ seed: Int) -> [Double] {
+            (0..<sparkPoints).map { i in max(0, base + amp * sin(Double(i + seed) / 2.7) + Double((i * 37 + seed) % 9) - 4) }
+        }
+        hot = [ProcRow(id: 14526, name: "ugrep", args: "ugrep -rhoi -E [^ \"']*(esrgan|upscayl|swinir)[^ \"']* ~/.codex/sessions",
+                       percent: 298, sustained: true, history: wave(285, 10, 0), elapsed: 7061,
+                       launcher: "claude", iconPath: "/Applications/Claude.app", cwd: "~/projects/demo", killable: true)]
+        top = [
+            ProcRow(id: 412, name: "WindowServer", args: "WindowServer -daemon", percent: 16, sustained: false,
+                    history: wave(14, 5, 3), elapsed: 270000, launcher: nil, iconPath: nil, cwd: nil, killable: false),
+            ProcRow(id: 34922, name: "Safari", args: "/Applications/Safari.app/Contents/MacOS/Safari", percent: 9, sustained: false,
+                    history: wave(6, 4, 7), elapsed: 105000, launcher: nil, iconPath: "/Applications/Safari.app", cwd: "/", killable: true),
+            ProcRow(id: 62267, name: "Telegram", args: "/Applications/Telegram.app/Contents/MacOS/Telegram", percent: 4, sustained: false,
+                    history: wave(3, 2, 11), elapsed: 260000, launcher: nil, iconPath: "/Applications/Telegram.app", cwd: "/", killable: true),
+            ProcRow(id: 581, name: "mds_stores", args: "/System/Library/Frameworks/CoreServices.framework/mds_stores", percent: 3, sustained: false,
+                    history: wave(3, 3, 5), elapsed: 270000, launcher: nil, iconPath: nil, cwd: nil, killable: false),
+        ]
+    }
+}
+
+@MainActor
+func renderSnapshot(to path: String, options: [String]) -> Never {
+    let dark = !options.contains("light")
+    NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    let monitor = Monitor()
+    if options.contains("live") {
+        monitor.tick(); sleep(2); monitor.tick()
+    } else {
+        monitor.loadDemo(overheated: options.contains("hot"))
+    }
+    let view = PopoverView(monitor: monitor, onQuit: {},
+                           expanded: options.contains("expand") ? 14526 : nil,
+                           confirming: options.contains("confirm") ? 14526 : nil)
+        .background(dark ? Color(white: 0.17) : Color(white: 0.97))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .environment(\.colorScheme, dark ? .dark : .light)
+        .padding(24)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = 2
+    guard let img = renderer.nsImage, let tiff = img.tiffRepresentation,
+          let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]),
+          (try? png.write(to: URL(fileURLWithPath: path))) != nil
+    else { FileHandle.standardError.write("не удалось сохранить \(path)\n".data(using: .utf8)!); exit(1) }
+    exit(0)
+}
+
+// MARK: - Запуск
+
+let app = NSApplication.shared
+let arguments = CommandLine.arguments
+if let i = arguments.firstIndex(of: "--snapshot"), i + 1 < arguments.count {
+    MainActor.assumeIsolated {
+        renderSnapshot(to: arguments[i + 1], options: Array(arguments.dropFirst(i + 2)))
+    }
+}
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

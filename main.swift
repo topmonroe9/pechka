@@ -10,7 +10,9 @@ let idleInterval: TimeInterval = 5        // опрос, пока панель �
 let liveInterval: TimeInterval = 2        // опрос, пока панель открыта
 let sustainedWindow: TimeInterval = 180   // сколько секунд нагрузка должна держаться
 let hotThreshold: Double = 80             // % одного ядра, выше которого процесс считается горячим
-let nowListSize = 5                       // сколько процессов показывать в «Сейчас»
+let smoothWindow: TimeInterval = 10      // за сколько секунд усреднять нагрузку в списке
+let listLimit = 25                        // сколько процессов показывать
+let maxListHeight: CGFloat = 330          // выше — список прокручивается
 let sparkPoints = 40                      // точек в графике у процесса
 
 // MARK: - Процессы
@@ -166,28 +168,45 @@ struct ProcRow: Identifiable {
     let id: pid_t
     let name: String
     let args: String
-    let percent: Double
+    var percent: Double
     let sustained: Bool
-    let history: [Double]
+    var history: [Double]
     let elapsed: Double
     let launcher: String?
     let iconPath: String?
     let cwd: String?
-    let killable: Bool
+    var killable: Bool
+    var gone = false
 }
 
+/// То, что не меняется, пока процесс жив.
+struct Meta { let args: String; let name: String; let launcher: String?; let iconPath: String?; let killable: Bool }
+
 final class Monitor: ObservableObject {
-    @Published var hot: [ProcRow] = []
-    @Published var top: [ProcRow] = []
+    /// Сначала долго грузящие, потом по средней нагрузке за `smoothWindow`.
+    @Published var rows: [ProcRow] = []
     @Published var cores: [Double] = []
     @Published var thermal: ProcessInfo.ThermalState = .nominal
     @Published var errors: [pid_t: String] = [:]
+    /// Пока курсор над списком, порядок и состав строк не меняются — только цифры.
+    private(set) var pinned: [pid_t]?
+    private var live: [ProcRow] = []
+    private var prevOrder: [pid_t] = []
 
     private var history: [pid_t: [Sample]] = [:]
+    private var meta: [pid_t: Meta] = [:]
     private let coreSampler = CoreSampler()
     private let selfPid = getpid()
 
     var total: Double { cores.isEmpty ? 0 : cores.reduce(0, +) / Double(cores.count) }
+    var worstHot: Double? { live.first(where: { $0.sustained })?.percent }
+
+    func pin() { if pinned == nil { pinned = rows.map(\.id) } }
+    func unpin() {
+        guard pinned != nil else { return }
+        pinned = nil
+        rows = live
+    }
 
     func tick() {
         let now = Date().timeIntervalSince1970
@@ -196,8 +215,8 @@ final class Monitor: ObservableObject {
         cores = coreSampler.sample()
         thermal = ProcessInfo.processInfo.thermalState
 
-        struct Candidate { let proc: Proc; let current: Double; let sustained: Double?; let series: [Double] }
-        var candidates: [Candidate] = []
+        struct Stat { let proc: Proc; let avg: Double; let sustained: Double?; let series: [Double] }
+        var stats: [pid_t: Stat] = [:]
         var fresh: [pid_t: [Sample]] = [:]
 
         for p in procs where p.pid != selfPid {
@@ -211,42 +230,74 @@ final class Monitor: ObservableObject {
             for i in h.indices.dropFirst() where h[i].wall > h[i - 1].wall {
                 series.append((h[i].cpu - h[i - 1].cpu) / (h[i].wall - h[i - 1].wall) * 100)
             }
-            let current = series.last ?? 0
+            // средняя за последние ~10 секунд: одиночные всплески не двигают строки
+            var avg = 0.0
+            if let base = h.last(where: { now - $0.wall >= smoothWindow }) ?? h.first, now > base.wall {
+                avg = (p.cpuSeconds - base.cpu) / (now - base.wall) * 100
+            }
 
             var sustained: Double?
             if let first = h.first, now - first.wall >= sustainedWindow {
-                let avg = (p.cpuSeconds - first.cpu) / (now - first.wall) * 100
-                if avg >= hotThreshold { sustained = avg }
-            } else if !series.isEmpty, p.elapsed >= sustainedWindow, current >= hotThreshold {
+                let a = (p.cpuSeconds - first.cpu) / (now - first.wall) * 100
+                if a >= hotThreshold { sustained = a }
+            } else if h.count >= 2, p.elapsed >= sustainedWindow, avg >= hotThreshold {
                 // истории ещё мало (Печка только запущена) — берём среднее за всю жизнь процесса
-                let avg = p.cpuSeconds / p.elapsed * 100
-                if avg >= hotThreshold { sustained = avg }
+                let a = p.cpuSeconds / p.elapsed * 100
+                if a >= hotThreshold { sustained = a }
             }
-            if current >= 1 || sustained != nil {
-                candidates.append(Candidate(proc: p, current: current, sustained: sustained,
-                                            series: Array(series.suffix(sparkPoints))))
-            }
+            stats[p.pid] = Stat(proc: p, avg: avg, sustained: sustained, series: Array(series.suffix(sparkPoints)))
         }
         history = fresh
+        meta = meta.filter { byPid[$0.key]?.args == $0.value.args }
 
-        func row(_ c: Candidate) -> ProcRow {
-            let p = c.proc
-            let from = launcher(p, byPid: byPid)
-            let ownBundle = executablePath(p.pid).flatMap(outerBundle)
-            let name = displayName(p)
-            return ProcRow(id: p.pid, name: name, args: p.args,
-                           percent: c.sustained ?? c.current, sustained: c.sustained != nil,
-                           history: c.series, elapsed: p.elapsed,
-                           launcher: from?.name == name ? nil : from?.name,
-                           iconPath: ownBundle ?? from?.bundle,
-                           cwd: workingDirectory(p.pid).map(shortenHome),
-                           killable: p.uid == getuid())
+        func row(_ s: Stat) -> ProcRow {
+            let p = s.proc
+            let m: Meta
+            if let cached = meta[p.pid] { m = cached } else {
+                let name = displayName(p)
+                let from = launcher(p, byPid: byPid)
+                m = Meta(args: p.args, name: name,
+                         launcher: from?.name == name ? nil : from?.name,
+                         iconPath: executablePath(p.pid).flatMap(outerBundle) ?? from?.bundle,
+                         killable: p.uid == getuid())
+                meta[p.pid] = m
+            }
+            return ProcRow(id: p.pid, name: m.name, args: p.args,
+                           percent: s.sustained ?? s.avg, sustained: s.sustained != nil,
+                           history: s.series, elapsed: p.elapsed,
+                           launcher: m.launcher, iconPath: m.iconPath,
+                           cwd: workingDirectory(p.pid).map(shortenHome), killable: m.killable)
         }
-        let hotC = candidates.filter { $0.sustained != nil }.sorted { $0.sustained! > $1.sustained! }
-        let hotPids = Set(hotC.map { $0.proc.pid })
-        let topC = candidates.filter { !hotPids.contains($0.proc.pid) }.sorted { $0.current > $1.current }.prefix(nowListSize)
-        hot = hotC.map(row)
-        top = topC.map(row)
+
+        let order = { (a: Stat, b: Stat, ka: Double, kb: Double) in ka != kb ? ka > kb : a.proc.pid < b.proc.pid }
+        let hot = stats.values.filter { $0.sustained != nil }.sorted { order($0, $1, $0.sustained!, $1.sustained!) }
+        // Начинаем с прежнего порядка; строка обгоняет соседа, только если грузит заметно сильнее.
+        let rank = Dictionary(prevOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        var rest = stats.values.filter { $0.sustained == nil && $0.avg >= 1 }
+            .sorted { (rank[$0.proc.pid] ?? Int.max, -$0.avg, $0.proc.pid) < (rank[$1.proc.pid] ?? Int.max, -$1.avg, $1.proc.pid) }
+        var swapped = true
+        while swapped {
+            swapped = false
+            for i in rest.indices.dropFirst() where rest[i].avg > rest[i - 1].avg * 1.3 + 2 {
+                rest.swapAt(i, i - 1)
+                swapped = true
+            }
+        }
+        prevOrder = rest.map(\.proc.pid)
+        live = (hot + rest.prefix(max(0, listLimit - hot.count))).map(row)
+
+        if let pinned {
+            let old = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            rows = pinned.compactMap { pid in
+                if let s = stats[pid], s.proc.args == (old[pid]?.args ?? s.proc.args) { return row(s) }
+                guard var r = old[pid] else { return nil }
+                r.gone = true
+                r.killable = false
+                return r
+            }
+        } else {
+            rows = live
+        }
         errors = errors.filter { byPid[$0.key] != nil }
     }
 
@@ -292,15 +343,25 @@ enum IconCache {
 
 // MARK: - Панель
 
+struct ListHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 struct PopoverView: View {
     @ObservedObject var monitor: Monitor
     var onQuit: () -> Void
+    var scrollable = true
     @State private var expanded: pid_t?
     @State private var confirming: pid_t?
+    @State private var listHeight: CGFloat = 0
+    @State private var quitHover = false
 
-    init(monitor: Monitor, onQuit: @escaping () -> Void, expanded: pid_t? = nil, confirming: pid_t? = nil) {
+    init(monitor: Monitor, onQuit: @escaping () -> Void, scrollable: Bool = true,
+         expanded: pid_t? = nil, confirming: pid_t? = nil) {
         self.monitor = monitor
         self.onQuit = onQuit
+        self.scrollable = scrollable
         _expanded = State(initialValue: expanded)
         _confirming = State(initialValue: confirming)
     }
@@ -308,63 +369,74 @@ struct PopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            Divider().padding(.horizontal, 14)
-
-            VStack(alignment: .leading, spacing: 2) {
-                if !monitor.hot.isEmpty {
-                    SectionTitle(text: "Долго грузят")
-                    ForEach(monitor.hot) { rowView($0) }
+            Divider().opacity(0.6)
+            if monitor.rows.isEmpty {
+                Text("Нагрузки нет")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+            } else if scrollable {
+                ScrollView {
+                    list.background(GeometryReader { g in
+                        Color.clear.preference(key: ListHeightKey.self, value: g.size.height)
+                    })
                 }
-                SectionTitle(text: "Сейчас")
-                if monitor.top.isEmpty {
-                    Text("Нагрузки нет")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                }
-                ForEach(monitor.top) { rowView($0) }
+                .frame(height: min(listHeight > 0 ? listHeight : CGFloat(monitor.rows.count) * 46 + 12, maxListHeight))
+                .onPreferenceChange(ListHeightKey.self) { listHeight = $0 }
+                .onHover { inside in inside ? monitor.pin() : monitor.unpin() }
+            } else {
+                list
             }
-            .padding(.horizontal, 6)
-            .padding(.bottom, 6)
-
-            Divider().padding(.horizontal, 14)
-            HStack {
-                Spacer()
-                Button("Выйти", action: onQuit)
-                    .buttonStyle(.plain)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 9)
         }
         .frame(width: 430)
         .animation(.easeOut(duration: 0.2), value: expanded)
         .animation(.easeOut(duration: 0.2), value: confirming)
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("\(Int((monitor.total * 100).rounded()))%")
-                        .font(.system(size: 38, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(monitor.total < 0.25 ? Color.primary : heat(monitor.total))
-                        .contentTransition(.numericText())
-                    Text("процессор")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Burners(loads: monitor.cores)
-            }
-            if let label = thermalLabel {
-                Label(label, systemImage: "thermometer.high")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(Color.red.opacity(0.16)))
-                    .foregroundStyle(.red)
+    private var list: some View {
+        VStack(spacing: 2) {
+            ForEach(monitor.rows) { row in
+                ProcessRowView(row: row, error: monitor.errors[row.id],
+                               expanded: $expanded, confirming: $confirming,
+                               onStop: { monitor.stop($0); confirming = nil })
             }
         }
-        .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 12)
+        .padding(6)
+        .animation(.easeInOut(duration: 0.3), value: monitor.rows.map(\.id))
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("\(Int((monitor.total * 100).rounded()))%")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(monitor.total < 0.25 ? Color.primary : heat(monitor.total))
+                    .contentTransition(.numericText())
+                Text("процессор")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let label = thermalLabel {
+                    Label(label, systemImage: "thermometer.high")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.16)))
+                        .foregroundStyle(.red)
+                        .padding(.top, 8)
+                }
+            }
+            Spacer()
+            Burners(loads: monitor.cores).padding(.top, 5)
+            Button(action: onQuit) {
+                Image(systemName: "power")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(quitHover ? Color.primary : Color.secondary.opacity(0.5))
+                    .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.plain)
+            .onHover { quitHover = $0 }
+            .help("Выйти")
+        }
+        .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 12)
     }
 
     private var thermalLabel: String? {
@@ -375,38 +447,22 @@ struct PopoverView: View {
         default: return nil
         }
     }
-
-    private func rowView(_ row: ProcRow) -> some View {
-        ProcessRowView(row: row, error: monitor.errors[row.id],
-                       expanded: $expanded, confirming: $confirming,
-                       onStop: { monitor.stop($0); confirming = nil })
-    }
-}
-
-struct SectionTitle: View {
-    let text: String
-    var body: some View {
-        Text(text)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
-    }
 }
 
 /// Ядра процессора — как конфорки: чем выше пламя, тем сильнее загружено.
 struct Burners: View {
     let loads: [Double]
     var body: some View {
-        HStack(alignment: .bottom, spacing: 5) {
+        HStack(alignment: .bottom, spacing: 4) {
             ForEach(Array(loads.enumerated()), id: \.offset) { _, load in
                 ZStack(alignment: .bottom) {
                     Capsule().fill(Color.primary.opacity(0.08))
                     Capsule()
                         .fill(flameGradient)
-                        .frame(height: max(4, 44 * load))
+                        .frame(height: max(4, 36 * load))
                         .opacity(0.35 + 0.65 * load)
                 }
-                .frame(width: 9, height: 44)
+                .frame(width: 8, height: 36)
                 .animation(.easeOut(duration: 0.6), value: load)
             }
         }
@@ -469,7 +525,8 @@ struct ProcessRowView: View {
 
     private var color: Color { row.sustained ? heat((row.percent - 20) / 180) : percentColor(row.percent) }
     private var subtitle: String {
-        [formatDuration(row.elapsed), row.launcher.map { "из \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        if row.gone { return "завершён" }
+        return [formatDuration(row.elapsed), row.launcher.map { "из \($0)" }].compactMap { $0 }.joined(separator: " · ")
     }
 
     var body: some View {
@@ -485,7 +542,10 @@ struct ProcessRowView: View {
                 Spacer(minLength: 6)
                 Sparkline(values: row.history, color: row.percent < 20 ? Color.secondary : color)
                     .frame(width: 56, height: 22)
-                Text("\(Int(row.percent.rounded()))%")
+                if row.sustained && !row.gone {
+                    Image(systemName: "flame.fill").font(.system(size: 11)).foregroundStyle(color)
+                }
+                Text(row.gone ? "—" : "\(Int(row.percent.rounded()))%")
                     .font(.system(size: 15, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(color)
@@ -507,7 +567,7 @@ struct ProcessRowView: View {
             .contentShape(Rectangle())
             .onTapGesture { expanded = expanded == row.id ? nil : row.id }
 
-            if confirming == row.id {
+            if confirming == row.id && !row.gone {
                 confirmStrip
             } else if expanded == row.id {
                 details
@@ -521,6 +581,7 @@ struct ProcessRowView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(hover ? Color.primary.opacity(0.06) : row.sustained ? Color.orange.opacity(0.09) : .clear)
         )
+        .opacity(row.gone ? 0.45 : 1)
         .onHover { hover = $0 }
     }
 
@@ -568,7 +629,7 @@ struct ProcessRowView: View {
 
 // MARK: - Строка меню
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = Monitor()
     private var item: NSStatusItem!
     private let popover = NSPopover()
@@ -581,6 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.imagePosition = .imageLeading
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
 
         refresh()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refresh() }
@@ -611,7 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateIcon() {
         guard let button = item.button else { return }
         let overheated = monitor.thermal == .serious || monitor.thermal == .critical
-        if let worst = monitor.hot.first?.percent {
+        if let worst = monitor.worstHot {
             button.image = symbol("flame.fill", color: .systemOrange)
             button.title = " \(Int(worst.rounded()))%"
         } else if overheated {
@@ -622,6 +684,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.title = ""
         }
     }
+
+    func popoverDidClose(_ notification: Notification) { monitor.unpin() }
 
     @objc private func toggle(_ sender: Any?) {
         if popover.isShown { popover.performClose(sender); return }
@@ -645,10 +709,10 @@ extension Monitor {
         func wave(_ base: Double, _ amp: Double, _ seed: Int) -> [Double] {
             (0..<sparkPoints).map { i in max(0, base + amp * sin(Double(i + seed) / 2.7) + Double((i * 37 + seed) % 9) - 4) }
         }
-        hot = [ProcRow(id: 14526, name: "ugrep", args: "ugrep -rhoi -E [^ \"']*(esrgan|upscayl|swinir)[^ \"']* ~/.codex/sessions",
-                       percent: 298, sustained: true, history: wave(285, 10, 0), elapsed: 7061,
-                       launcher: "claude", iconPath: "/Applications/Claude.app", cwd: "~/projects/demo", killable: true)]
-        top = [
+        rows = [
+            ProcRow(id: 14526, name: "ugrep", args: "ugrep -rhoi -E [^ \"']*(esrgan|upscayl|swinir)[^ \"']* ~/.codex/sessions",
+                    percent: 298, sustained: true, history: wave(285, 10, 0), elapsed: 7061,
+                    launcher: "claude", iconPath: "/Applications/Claude.app", cwd: "~/projects/demo", killable: true),
             ProcRow(id: 412, name: "WindowServer", args: "WindowServer -daemon", percent: 16, sustained: false,
                     history: wave(14, 5, 3), elapsed: 270000, launcher: nil, iconPath: nil, cwd: nil, killable: false),
             ProcRow(id: 34922, name: "Safari", args: "/Applications/Safari.app/Contents/MacOS/Safari", percent: 9, sustained: false,
@@ -671,7 +735,7 @@ func renderSnapshot(to path: String, options: [String]) -> Never {
     } else {
         monitor.loadDemo(overheated: options.contains("hot"))
     }
-    let view = PopoverView(monitor: monitor, onQuit: {},
+    let view = PopoverView(monitor: monitor, onQuit: {}, scrollable: false,
                            expanded: options.contains("expand") ? 14526 : nil,
                            confirming: options.contains("confirm") ? 14526 : nil)
         .background(dark ? Color(white: 0.17) : Color(white: 0.97))

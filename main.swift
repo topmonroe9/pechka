@@ -29,8 +29,11 @@ struct Proc {
     let uid: uid_t
     let cpuSeconds: Double
     let elapsed: Double
-    let args: String
+    /// Когда запущен; по нему видно, что pid достался другому процессу.
+    let start: Double
 }
+
+func sameStart(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 3 }
 
 /// «1-02:03:04», «347:50.37», «00:17» → секунды.
 func parseClock(_ s: Substring) -> Double {
@@ -45,35 +48,43 @@ func parseClock(_ s: Substring) -> Double {
     return days * 86400 + total
 }
 
-func runPS() -> [Proc] {
+func ps(_ arguments: [String]) -> String {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/bin/ps")
-    task.arguments = ["-axww", "-o", "pid=,ppid=,uid=,time=,etime=,args="]
+    task.arguments = arguments
     let pipe = Pipe()
     task.standardOutput = pipe
     task.standardError = FileHandle.nullDevice
-    do { try task.run() } catch { return [] }
+    do { try task.run() } catch { return "" }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
-    guard let text = String(data: data, encoding: .utf8) else { return [] }
+    return String(decoding: data, as: UTF8.self)
+}
 
+/// Время процессора нужно и у системных процессов, а его отдаёт только ps (у него setuid).
+/// Командные строки сюда не входят: их берём только для строк, которые показываем.
+func runPS(_ pids: [pid_t]? = nil) -> [Proc] {
+    let target = pids.map { ["-p", $0.map(String.init).joined(separator: ",")] } ?? ["-ax"]
+    let now = Date().timeIntervalSince1970
     var result: [Proc] = []
-    for line in text.split(separator: "\n") {
-        // первые пять полей — без пробелов, остальное — командная строка
-        var fields: [Substring] = []
-        var rest = line[...]
-        for _ in 0..<5 {
-            rest = rest.drop(while: { $0 == " " })
-            guard let end = rest.firstIndex(of: " ") else { break }
-            fields.append(rest[..<end])
-            rest = rest[end...]
-        }
-        guard fields.count == 5,
-              let pid = pid_t(fields[0]), let ppid = pid_t(fields[1]), let uid = uid_t(fields[2])
-        else { continue }
-        result.append(Proc(pid: pid, ppid: ppid, uid: uid,
-                           cpuSeconds: parseClock(fields[3]), elapsed: parseClock(fields[4]),
-                           args: String(rest.drop(while: { $0 == " " }))))
+    for line in ps(target + ["-o", "pid=,ppid=,uid=,time=,etime="]).split(separator: "\n") {
+        let f = line.split(separator: " ")
+        guard f.count == 5, let pid = pid_t(f[0]), let ppid = pid_t(f[1]), let uid = uid_t(f[2]) else { continue }
+        let elapsed = parseClock(f[4])
+        result.append(Proc(pid: pid, ppid: ppid, uid: uid, cpuSeconds: parseClock(f[3]),
+                           elapsed: elapsed, start: now - elapsed))
+    }
+    return result
+}
+
+/// Командные строки одним вызовом ps.
+func commandLines(_ pids: [pid_t]) -> [pid_t: String] {
+    guard !pids.isEmpty else { return [:] }
+    var result: [pid_t: String] = [:]
+    for line in ps(["-ww", "-p", pids.map(String.init).joined(separator: ","), "-o", "pid=,args="]).split(separator: "\n") {
+        let t = line.drop(while: { $0 == " " })
+        guard let sp = t.firstIndex(of: " "), let pid = pid_t(t[..<sp]) else { continue }
+        result[pid] = String(t[sp...].drop(while: { $0 == " " }))
     }
     return result
 }
@@ -100,8 +111,8 @@ func outerBundle(_ executable: String) -> String? {
 }
 
 /// Имя, под которым процесс себя запустил: у «ugrep», запущенного бинарником claude, — «ugrep».
-func displayName(_ p: Proc) -> String {
-    let first = p.args.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+func displayName(_ p: Proc, args: String) -> String {
+    let first = args.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
     if !first.isEmpty && !first.hasPrefix("/") { return (first as NSString).lastPathComponent }
     if let path = executablePath(p.pid) { return (path as NSString).lastPathComponent }
     return (first as NSString).lastPathComponent
@@ -246,10 +257,11 @@ struct ProcRow: Identifiable {
     let cwd: String?
     var killable: Bool
     var gone = false
+    var start: Double = 0
 }
 
 /// То, что не меняется, пока процесс жив.
-struct Meta { let args: String; let name: String; let launcher: String?; let iconPath: String?; let killable: Bool }
+struct Meta { let start: Double; let args: String; let name: String; let launcher: String?; let iconPath: String?; let killable: Bool }
 
 final class Monitor: ObservableObject {
     /// Сначала долго грузящие, потом по средней нагрузке за `smoothWindow`.
@@ -323,25 +335,27 @@ final class Monitor: ObservableObject {
             stats[p.pid] = Stat(proc: p, avg: avg, sustained: sustained, series: Array(series.suffix(sparkPoints)))
         }
         history = fresh
-        meta = meta.filter { byPid[$0.key]?.args == $0.value.args }
+        meta = meta.filter { m in byPid[m.key].map { sameStart($0.start, m.value.start) } ?? false }
 
+        var lines: [pid_t: String] = [:]
         func row(_ s: Stat) -> ProcRow {
             let p = s.proc
             let m: Meta
             if let cached = meta[p.pid] { m = cached } else {
-                let name = displayName(p)
+                let args = lines[p.pid] ?? ""
+                let name = displayName(p, args: args)
                 let from = launcher(p, byPid: byPid)
-                m = Meta(args: p.args, name: name,
+                m = Meta(start: p.start, args: args, name: name,
                          launcher: from?.name == name ? nil : from?.name,
                          iconPath: executablePath(p.pid).flatMap(outerBundle) ?? from?.bundle,
                          killable: p.uid == getuid())
                 meta[p.pid] = m
             }
-            return ProcRow(id: p.pid, name: m.name, args: p.args,
+            return ProcRow(id: p.pid, name: m.name, args: m.args,
                            percent: s.sustained ?? s.avg, sustained: s.sustained != nil,
                            history: s.series, elapsed: p.elapsed,
                            launcher: m.launcher, iconPath: m.iconPath,
-                           cwd: workingDirectory(p.pid).map(shortenHome), killable: m.killable)
+                           cwd: workingDirectory(p.pid).map(shortenHome), killable: m.killable, start: p.start)
         }
 
         let order = { (a: Stat, b: Stat, ka: Double, kb: Double) in ka != kb ? ka > kb : a.proc.pid < b.proc.pid }
@@ -359,12 +373,14 @@ final class Monitor: ObservableObject {
             }
         }
         prevOrder = rest.map(\.proc.pid)
-        live = (hot + rest.prefix(max(0, listLimit - hot.count))).map(row)
+        let shown = hot + rest.prefix(max(0, listLimit - hot.count))
+        lines = commandLines(shown.map(\.proc.pid).filter { meta[$0] == nil })
+        live = shown.map(row)
 
         if let pinned {
             let old = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             rows = pinned.compactMap { pid in
-                if let s = stats[pid], s.proc.args == (old[pid]?.args ?? s.proc.args) { return row(s) }
+                if let s = stats[pid], sameStart(s.proc.start, old[pid]?.start ?? s.proc.start) { return row(s) }
                 guard var r = old[pid] else { return nil }
                 r.gone = true
                 r.killable = false
@@ -379,7 +395,7 @@ final class Monitor: ObservableObject {
     func stop(_ row: ProcRow) {
         errors[row.id] = nil
         // pid мог достаться другому процессу
-        guard runPS().first(where: { $0.pid == row.id })?.args == row.args else { tick(); return }
+        guard let cur = runPS([row.id]).first, sameStart(cur.start, row.start) else { tick(); return }
         if kill(row.id, SIGTERM) != 0 {
             errors[row.id] = "Не получилось остановить: " + (errno == EPERM ? "нет прав" : String(cString: strerror(errno)))
             return
@@ -387,7 +403,7 @@ final class Monitor: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.tick() }
         // не ушёл сам за 3 секунды — останавливаем принудительно
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            if runPS().first(where: { $0.pid == row.id })?.args == row.args { kill(row.id, SIGKILL) }
+            if let cur = runPS([row.id]).first, sameStart(cur.start, row.start) { kill(row.id, SIGKILL) }
             self?.tick()
         }
     }
@@ -735,11 +751,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
         refresh()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refresh() }
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             let interval = self.popover.isShown ? liveInterval : idleInterval
             if Date().timeIntervalSince(self.lastTick) >= interval { self.refresh() }
         }
+        timer.tolerance = 0.5   // система может будить Печку вместе с другими
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func refresh() {
@@ -777,21 +795,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         return img
     }
 
+    private var shownIcon = ""
+
+    /// Значок перерисовывается, только когда что-то на нём поменялось.
     private func updateIcon() {
         guard let button = item.button else { return }
+        let (name, color, title): (String, NSColor?, String)
         if monitor.overheated {
-            button.image = symbol("thermometer.high", color: .systemRed)
-            button.title = monitor.temperature.map { " \(Int($0.rounded()))°" } ?? ""
+            (name, color, title) = ("thermometer.high", .systemRed, monitor.temperature.map { " \(Int($0.rounded()))°" } ?? "")
         } else if let worst = monitor.worstHot {
-            button.image = symbol("flame.fill", color: .systemOrange)
-            button.title = " \(Int(worst.rounded()))%"
+            (name, color, title) = ("flame.fill", .systemOrange, " \(Int(worst.rounded()))%")
         } else {
-            button.image = symbol("flame", color: nil)
-            button.title = ""
+            (name, color, title) = ("flame", nil, "")
         }
+        let key = name + title
+        guard key != shownIcon else { return }
+        shownIcon = key
+        button.image = symbol(name, color: color)
+        button.title = title
     }
 
-    func popoverDidClose(_ notification: Notification) { monitor.unpin() }
+    func popoverDidClose(_ notification: Notification) {
+        monitor.unpin()
+        popover.contentViewController = nil   // закрытая панель не пересчитывается
+    }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {

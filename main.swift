@@ -1,6 +1,8 @@
 // Печка — значок в строке меню: какие процессы долго грузят процессор, с кнопкой «Остановить».
 import AppKit
 import SwiftUI
+import IOKit
+import UserNotifications
 import UniformTypeIdentifiers
 import Darwin
 
@@ -14,6 +16,10 @@ let smoothWindow: TimeInterval = 10      // за сколько секунд у�
 let listLimit = 25                        // сколько процессов показывать
 let maxListHeight: CGFloat = 330          // выше — список прокручивается
 let sparkPoints = 40                      // точек в графике у процесса
+let overheatTemp: Double = 95             // °C на самом горячем ядре — перегрев
+let overheatHold: TimeInterval = 60       // столько секунд перегрева — и приходит уведомление
+let coolTemp: Double = 85                 // ниже — перегрев кончился, следующее уведомление снова можно
+let alertCooldown: TimeInterval = 1800    // не чаще одного уведомления за полчаса
 
 // MARK: - Процессы
 
@@ -160,6 +166,69 @@ final class CoreSampler {
     }
 }
 
+// MARK: - Температура
+
+/// Датчики ядер в SMC (ключи Tp*, Te*, Tf* у Apple Silicon); прав администратора не нужно.
+final class ThermalSensor {
+    private var conn: io_connect_t = 0
+    private var keys: [UInt32] = []
+
+    init() {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != 0 else { return }
+        defer { IOObjectRelease(service) }
+        guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else { conn = 0; return }
+        guard let total = request(key: fourCC("#KEY"), command: 9).flatMap({ info in
+            request(key: fourCC("#KEY"), command: 5, size: load(info, 28))
+        }).map({ UInt32(bigEndian: load($0, 48)) }) else { return }
+        let flt = fourCC("flt ")
+        for i in 0..<total {
+            guard let entry = request(key: 0, command: 8, index: i) else { continue }
+            let key: UInt32 = load(entry, 0)
+            guard key >> 24 == 0x54, [0x70, 0x65, 0x66].contains((key >> 16) & 0xff),   // T + p|e|f
+                  let info = request(key: key, command: 9),
+                  load(info, 28) as UInt32 == 4, load(info, 32) as UInt32 == flt
+            else { continue }
+            keys.append(key)
+        }
+    }
+
+    deinit { if conn != 0 { IOServiceClose(conn) } }
+
+    /// Самое горячее ядро, °C.
+    func read() -> Double? {
+        let values = keys.compactMap { key -> Double? in
+            guard let out = request(key: key, command: 5, size: 4) else { return nil }
+            let v = Double(Float(bitPattern: load(out, 48)))
+            return v > 10 && v < 130 ? v : nil
+        }
+        return values.max()
+    }
+
+    private func fourCC(_ s: String) -> UInt32 { s.utf8.reduce(0) { $0 << 8 | UInt32($1) } }
+    private func load(_ b: [UInt8], _ offset: Int) -> UInt32 { b.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) } }
+
+    /// Структура SMCKeyData_t (80 байт): key@0, dataSize@28, dataType@32, result@40, data8@42, data32@44, bytes@48.
+    private func request(key: UInt32, command: UInt8, size: UInt32 = 0, index: UInt32 = 0) -> [UInt8]? {
+        guard conn != 0 else { return nil }
+        var input = [UInt8](repeating: 0, count: 80)
+        input.withUnsafeMutableBytes { p in
+            p.storeBytes(of: key, toByteOffset: 0, as: UInt32.self)
+            p.storeBytes(of: size, toByteOffset: 28, as: UInt32.self)
+            p.storeBytes(of: command, toByteOffset: 42, as: UInt8.self)
+            p.storeBytes(of: index, toByteOffset: 44, as: UInt32.self)
+        }
+        var output = [UInt8](repeating: 0, count: 80)
+        var outSize = 80
+        let r = input.withUnsafeBytes { i in
+            output.withUnsafeMutableBytes { o in
+                IOConnectCallStructMethod(conn, 2, i.baseAddress, 80, o.baseAddress, &outSize)
+            }
+        }
+        return r == KERN_SUCCESS && output[40] == 0 ? output : nil
+    }
+}
+
 // MARK: - Наблюдение
 
 struct Sample { let wall: Double; let cpu: Double }
@@ -187,6 +256,7 @@ final class Monitor: ObservableObject {
     @Published var rows: [ProcRow] = []
     @Published var cores: [Double] = []
     @Published var thermal: ProcessInfo.ThermalState = .nominal
+    @Published var temperature: Double?
     @Published var errors: [pid_t: String] = [:]
     /// Пока курсор над списком, порядок и состав строк не меняются — только цифры.
     private(set) var pinned: [pid_t]?
@@ -196,10 +266,14 @@ final class Monitor: ObservableObject {
     private var history: [pid_t: [Sample]] = [:]
     private var meta: [pid_t: Meta] = [:]
     private let coreSampler = CoreSampler()
+    private lazy var sensor = ThermalSensor()
     private let selfPid = getpid()
 
     var total: Double { cores.isEmpty ? 0 : cores.reduce(0, +) / Double(cores.count) }
     var worstHot: Double? { live.first(where: { $0.sustained })?.percent }
+    var busiest: ProcRow? { live.max { $0.percent < $1.percent } }
+    var overheated: Bool { (temperature ?? 0) >= overheatTemp || thermal == .serious || thermal == .critical }
+    var cooled: Bool { (temperature ?? 0) < coolTemp && thermal != .serious && thermal != .critical }
 
     func pin() { if pinned == nil { pinned = rows.map(\.id) } }
     func unpin() {
@@ -214,6 +288,7 @@ final class Monitor: ObservableObject {
         let byPid = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
         cores = coreSampler.sample()
         thermal = ProcessInfo.processInfo.thermalState
+        temperature = sensor.read()
 
         struct Stat { let proc: Proc; let avg: Double; let sustained: Double?; let series: [Double] }
         var stats: [pid_t: Stat] = [:]
@@ -328,6 +403,8 @@ func heat(_ f: Double) -> Color {
 
 func percentColor(_ p: Double) -> Color { p < 20 ? .secondary : heat((p - 20) / 180) }
 
+func temperatureColor(_ t: Double) -> Color { t < 60 ? .primary : heat((t - 60) / 35) }
+
 let flameGradient = LinearGradient(colors: [heat(0), heat(0.55), heat(1)], startPoint: .bottom, endPoint: .top)
 
 enum IconCache {
@@ -408,11 +485,17 @@ struct PopoverView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 0) {
-                Text("\(Int((monitor.total * 100).rounded()))%")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(monitor.total < 0.25 ? Color.primary : heat(monitor.total))
-                    .contentTransition(.numericText())
+                HStack(alignment: .firstTextBaseline, spacing: 14) {
+                    Text("\(Int((monitor.total * 100).rounded()))%")
+                        .foregroundStyle(monitor.total < 0.25 ? Color.primary : heat(monitor.total))
+                    if let t = monitor.temperature {
+                        Text("\(Int(t.rounded()))°")
+                            .foregroundStyle(temperatureColor(t))
+                    }
+                }
+                .font(.system(size: 30, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText())
                 Text("процессор")
                     .font(.caption).foregroundStyle(.secondary)
                 if let label = thermalLabel {
@@ -629,11 +712,14 @@ struct ProcessRowView: View {
 
 // MARK: - Строка меню
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private let monitor = Monitor()
     private var item: NSStatusItem!
     private let popover = NSPopover()
     private var lastTick: Date = .distantPast
+    private var overheatSince: Date?
+    private var alertArmed = true
+    private var lastAlert: Date = .distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -643,6 +729,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
 
         refresh()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refresh() }
@@ -657,6 +746,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lastTick = Date()
         monitor.tick()
         updateIcon()
+        checkOverheat()
+    }
+
+    /// Перегрев держится `overheatHold` секунд — одно уведомление; следующее — только после остывания.
+    private func checkOverheat() {
+        let now = Date()
+        guard monitor.overheated else {
+            overheatSince = nil
+            if monitor.cooled { alertArmed = true }
+            return
+        }
+        let since = overheatSince ?? now
+        overheatSince = since
+        guard alertArmed, now.timeIntervalSince(since) >= overheatHold,
+              now.timeIntervalSince(lastAlert) >= alertCooldown else { return }
+        alertArmed = false
+        lastAlert = now
+        postOverheatAlert(monitor)
     }
 
     private func symbol(_ name: String, color: NSColor?) -> NSImage? {
@@ -672,13 +779,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateIcon() {
         guard let button = item.button else { return }
-        let overheated = monitor.thermal == .serious || monitor.thermal == .critical
-        if let worst = monitor.worstHot {
+        if monitor.overheated {
+            button.image = symbol("thermometer.high", color: .systemRed)
+            button.title = monitor.temperature.map { " \(Int($0.rounded()))°" } ?? ""
+        } else if let worst = monitor.worstHot {
             button.image = symbol("flame.fill", color: .systemOrange)
             button.title = " \(Int(worst.rounded()))%"
-        } else if overheated {
-            button.image = symbol("thermometer.high", color: .systemRed)
-            button.title = ""
         } else {
             button.image = symbol("flame", color: nil)
             button.title = ""
@@ -687,8 +793,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) { monitor.unpin() }
 
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            if self?.popover.isShown == false { self?.showPopover() }
+        }
+        completionHandler()
+    }
+
     @objc private func toggle(_ sender: Any?) {
         if popover.isShown { popover.performClose(sender); return }
+        showPopover()
+    }
+
+    private func showPopover() {
         guard let button = item.button else { return }
         refresh()
         let host = NSHostingController(rootView: PopoverView(monitor: monitor, onQuit: { NSApp.terminate(nil) }))
@@ -700,12 +823,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
+func postOverheatAlert(_ monitor: Monitor) {
+    let content = UNMutableNotificationContent()
+    content.title = monitor.temperature.map { "Перегрев · \(Int($0.rounded()))°" } ?? "Перегрев"
+    if let top = monitor.busiest, top.percent >= 50 {
+        content.body = "Больше всех грузит \(top.name) — \(Int(top.percent.rounded()))%"
+    }
+    content.sound = .default
+    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "overheat", content: content, trigger: nil))
+}
+
 // MARK: - Картинка: Pechka --snapshot out.png [dark|light] [live] [hot] [expand|confirm]
 
 extension Monitor {
     func loadDemo(overheated: Bool) {
         cores = [0.98, 0.99, 0.97, 0.46, 0.31, 0.22, 0.12, 0.27, 0.08, 0.17]
         thermal = overheated ? .serious : .nominal
+        temperature = overheated ? 94 : 47
         func wave(_ base: Double, _ amp: Double, _ seed: Int) -> [Double] {
             (0..<sparkPoints).map { i in max(0, base + amp * sin(Double(i + seed) / 2.7) + Double((i * 37 + seed) % 9) - 4) }
         }
@@ -755,6 +889,23 @@ func renderSnapshot(to path: String, options: [String]) -> Never {
 
 let app = NSApplication.shared
 let arguments = CommandLine.arguments
+// Pechka --notify: прислать пробное уведомление о перегреве по текущим цифрам
+if arguments.contains("--notify") {
+    let center = UNUserNotificationCenter.current()
+    let monitor = Monitor()
+    monitor.tick(); sleep(2); monitor.tick()
+    let done = DispatchSemaphore(value: 0)
+    center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+        print("разрешено:", granted, error.map { "\($0)" } ?? "")
+        done.signal()
+    }
+    done.wait()
+    postOverheatAlert(monitor)
+    sleep(2)
+    center.getDeliveredNotifications { list in print("доставлено:", list.count); done.signal() }
+    done.wait()
+    exit(0)
+}
 if let i = arguments.firstIndex(of: "--snapshot"), i + 1 < arguments.count {
     MainActor.assumeIsolated {
         renderSnapshot(to: arguments[i + 1], options: Array(arguments.dropFirst(i + 2)))
